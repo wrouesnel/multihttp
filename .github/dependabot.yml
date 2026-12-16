@@ -13,7 +13,8 @@ updates:
         applies-to: security-updates
         patterns: ["*"]
   - package-ecosystem: "gomod"
-    directory: "/"
+    # The library has no dependencies; tools/ holds the go-enum code generator.
+    directories: ["/", "/tools"]
     schedule:
       interval: "weekly"
     groups:

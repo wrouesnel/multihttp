@@ -1,9 +1,8 @@
----
 name: Build and Test
 "on":
   push:
     branches:
-      - "**"
+      - main
     tags:
       - v*
   pull_request:
@@ -22,7 +21,8 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: stable
+          check-latest: true
       - name: Check formatting
         run: go run "$GOLANGCI_LINT" fmt --no-config --enable=gofmt --enable=goimports --diff ./...
       - name: Check generated code is current
@@ -38,7 +38,8 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: stable
+          check-latest: true
       - name: Vet
         run: go vet ./...
       - name: Lint
@@ -46,16 +47,26 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The go.mod minimum, and the current release.
+        go-version: ["1.22", "stable"]
+    env:
+      # Test on the toolchain installed, not one go.mod asks for.
+      GOTOOLCHAIN: local
     steps:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Setup Go
         uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: ${{ matrix.go-version }}
+          check-latest: true
       - name: Test
         run: go test -race -covermode=atomic -coverprofile=.cover.out ./...
       - name: Coveralls
+        if: matrix.go-version == 'stable'
         # Coverage upload is informational; a Coveralls outage must not fail CI.
         continue-on-error: true
         uses: shogo82148/actions-goveralls@v1

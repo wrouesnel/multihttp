@@ -1,525 +1,724 @@
 package multihttp
 
 import (
+	"bufio"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"math/big"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/samber/lo"
-	"github.com/wrouesnel/certutils"
-	. "gopkg.in/check.v1"
-	"resty.dev/v3"
 )
 
-// Hook up gocheck into the "go test" runner.
-func Test(t *testing.T) { TestingT(t) }
+// testPKI holds file paths of a server CA and certificate, a client CA with a
+// client certificate it signed, and a client certificate from an unrelated CA.
+type testPKI struct {
+	dir string
 
-type MultiHTTPSuite struct {
-	cARootPath string
-	cARootKey  string
+	serverCA   *x509.Certificate
+	serverCert string
+	serverKey  string
 
-	serverCertPath string
-	serverKeyPath  string
-
-	clientCARootPath string
-	clientCARootKey  string
-
-	clientCertPath string
-	clientKeyPath  string
+	clientCA        string
+	clientCert      tls.Certificate
+	wrongClientCert tls.Certificate
 }
 
-var _ = Suite(&MultiHTTPSuite{})
-
-func (s *MultiHTTPSuite) SetUpSuite(c *C) {
-	certsDir := c.MkDir()
-
-	s.cARootPath = filepath.Join(certsDir, "ca.crt")
-	s.cARootKey = filepath.Join(certsDir, "ca.key")
-	s.clientCARootPath = filepath.Join(certsDir, "client-ca.crt")
-	s.clientCARootKey = filepath.Join(certsDir, "client-ca.key")
-	s.serverCertPath = filepath.Join(certsDir, "server.crt")
-	s.serverKeyPath = filepath.Join(certsDir, "server.key")
-	s.clientCertPath = filepath.Join(certsDir, "client.crt")
-	s.clientKeyPath = filepath.Join(certsDir, "client.key")
-
-	caCert, caKey := generateTestCA(c)
-	lo.Must0(
-		os.WriteFile(
-			s.cARootPath,
-			lo.Must(certutils.EncodeCertificates(caCert)),
-			os.FileMode(0600),
-		),
-	)
-	lo.Must0(
-		os.WriteFile(
-			s.cARootKey,
-			lo.Must(certutils.EncodeKeys(caKey)),
-			os.FileMode(0600),
-		),
-	)
-
-	cert, key := generateServerCert(c, caCert, caKey)
-	lo.Must0(
-		os.WriteFile(
-			s.serverCertPath,
-			lo.Must(certutils.EncodeCertificates(cert)),
-			os.FileMode(0600),
-		),
-	)
-	lo.Must0(
-		os.WriteFile(
-			s.serverKeyPath,
-			lo.Must(certutils.EncodeKeys(key)),
-			os.FileMode(0600),
-		),
-	)
-
-	clientCACert, clientCAKey := generateTestCA(c)
-	lo.Must0(
-		os.WriteFile(
-			s.clientCARootPath,
-			lo.Must(certutils.EncodeCertificates(clientCACert)),
-			os.FileMode(0600),
-		),
-	)
-	lo.Must0(
-		os.WriteFile(
-			s.clientCARootKey,
-			lo.Must(certutils.EncodeKeys(clientCAKey)),
-			os.FileMode(0600),
-		),
-	)
-
-	clientCert, clientKey := generateClientCert(c, clientCACert, clientCAKey)
-	lo.Must0(
-		os.WriteFile(
-			s.clientCertPath,
-			lo.Must(certutils.EncodeCertificates(clientCert)),
-			os.FileMode(0600),
-		),
-	)
-	lo.Must0(
-		os.WriteFile(
-			s.clientKeyPath,
-			lo.Must(certutils.EncodeKeys(clientKey)),
-			os.FileMode(0600),
-		),
-	)
+type issuer struct {
+	cert *x509.Certificate
+	key  *ecdsa.PrivateKey
 }
 
-func (s *MultiHTTPSuite) TestParseAddress(c *C) {
-	addrConfig, err := ParseAddress("unix:///tmp/test.socket")
+var serial int64
 
-	c.Assert(err, IsNil)
-	c.Assert(addrConfig.NetworkType, Equals, "unix")
-	c.Assert(addrConfig.Address, Equals, "/tmp/test.socket")
-
-	addrConfig, err = ParseAddress("tcp://0.0.0.0:8080")
-
-	c.Assert(err, IsNil)
-	c.Assert(addrConfig.NetworkType, Equals, "tcp")
-	c.Assert(addrConfig.Address, Equals, "0.0.0.0:8080")
-
-	testAddr := fmt.Sprintf(
-		"tcps://0.0.0.0:443/?tlscert=%s&tlskey=%s&tlsclientca=%s",
-		s.serverCertPath,
-		s.serverKeyPath,
-		s.clientCARootPath,
-	)
-
-	addrConfig, err = ParseAddress(testAddr)
-	c.Assert(err, IsNil)
-	c.Assert(addrConfig.NetworkType, Equals, "tcp")
-	c.Assert(addrConfig.Address, Equals, "0.0.0.0:443")
-	c.Assert(addrConfig.TLSConfig, NotNil)
-
-	addrConfig, err = ParseAddress("fake://0.0.0.0:8080")
-	c.Assert(errors.Is(err, ErrUnknownListenScheme), Equals, true)
+func newKey(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
 }
 
-// TestParseAddressErrors checks that misconfigured TLS addresses fail with the
-// matching sentinel error.
-func (s *MultiHTTPSuite) TestParseAddressErrors(c *C) {
-	emptyPEM := filepath.Join(c.MkDir(), "empty.crt")
-	lo.Must0(os.WriteFile(emptyPEM, []byte("not a certificate\n"), os.FileMode(0600)))
+func newCA(t *testing.T, name string) issuer {
+	t.Helper()
+	key := newKey(t)
+	serial++
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(serial),
+		Subject:               pkix.Name{CommonName: name},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return issuer{cert: cert, key: key}
+}
+
+func (ca issuer) issue(t *testing.T, name string, usage x509.ExtKeyUsage) (*x509.Certificate, *ecdsa.PrivateKey) {
+	t.Helper()
+	key := newKey(t)
+	serial++
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(serial),
+		Subject:      pkix.Name{CommonName: name},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{usage},
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert, key
+}
+
+func writePEM(t *testing.T, path, blockType string, der []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: blockType, Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeKey(t *testing.T, path string, key *ecdsa.PrivateKey) {
+	t.Helper()
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writePEM(t, path, "PRIVATE KEY", der)
+}
+
+func clientTLSCert(cert *x509.Certificate, key *ecdsa.PrivateKey) tls.Certificate {
+	return tls.Certificate{Certificate: [][]byte{cert.Raw}, PrivateKey: key, Leaf: cert}
+}
+
+func newTestPKI(t *testing.T) *testPKI {
+	t.Helper()
+	// "c++" checks that '+' in file paths survives query parsing.
+	dir := filepath.Join(t.TempDir(), "c++ dir")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := &testPKI{dir: dir}
+
+	serverCA := newCA(t, "server CA")
+	p.serverCA = serverCA.cert
+	cert, key := serverCA.issue(t, "server", x509.ExtKeyUsageServerAuth)
+	p.serverCert = filepath.Join(dir, "server.crt")
+	p.serverKey = filepath.Join(dir, "server.key")
+	writePEM(t, p.serverCert, "CERTIFICATE", cert.Raw)
+	writeKey(t, p.serverKey, key)
+
+	clientCA := newCA(t, "client CA")
+	p.clientCA = filepath.Join(dir, "client-ca.crt")
+	writePEM(t, p.clientCA, "CERTIFICATE", clientCA.cert.Raw)
+	p.clientCert = clientTLSCert(clientCA.issue(t, "client", x509.ExtKeyUsageClientAuth))
+
+	wrongCA := newCA(t, "unrelated CA")
+	p.wrongClientCert = clientTLSCert(wrongCA.issue(t, "intruder", x509.ExtKeyUsageClientAuth))
+
+	return p
+}
+
+// tlsAddr returns a TLS address for host on the given scheme, with the server
+// certificate and extra params appended.
+func (p *testPKI) tlsAddr(scheme, host string, extra ...string) string {
+	params := append([]string{"tlscert=" + p.serverCert, "tlskey=" + p.serverKey}, extra...)
+	return scheme + "://" + host + "?" + strings.Join(params, "&")
+}
+
+func httpEcho(w http.ResponseWriter, _ *http.Request) {
+	_, _ = io.WriteString(w, "ok")
+}
+
+// freeTCPAddr returns a loopback address with a port that was free a moment ago.
+func freeTCPAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	return addr
+}
+
+// busyTCPAddr returns a loopback address that is in use for the rest of the test.
+func busyTCPAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	return l.Addr().String()
+}
+
+// shortSocketPath returns a Unix socket path short enough for sun_path.
+func shortSocketPath(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "mh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "s.sock")
+}
+
+func mustListen(t *testing.T, addresses ...string) []net.Listener {
+	t.Helper()
+	listeners, _, err := Listen(addresses, http.HandlerFunc(httpEcho))
+	if err != nil {
+		t.Fatalf("Listen(%q): %v", addresses, err)
+	}
+	t.Cleanup(func() { CloseAndCleanUpListeners(listeners) })
+	return listeners
+}
+
+func get(client *http.Client, url string) (string, error) {
+	resp, err := client.Get(url)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	return string(body), err
+}
+
+func unixClient(path string, tlsConfig *tls.Config) *http.Client {
+	return &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: tlsConfig,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", path)
+			},
+		},
+	}
+}
+
+func (p *testPKI) tlsClient(clientCert *tls.Certificate) *http.Client {
+	roots := x509.NewCertPool()
+	roots.AddCert(p.serverCA)
+	cfg := &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	if clientCert != nil {
+		// Send the certificate whatever CAs the server says it accepts.
+		cfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return clientCert, nil
+		}
+	}
+	return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: cfg}}
+}
+
+func TestParseAddressValid(t *testing.T) {
+	p := newTestPKI(t)
 
 	cases := []struct {
-		name    string
-		address string
-		want    error
+		addr     string
+		network  string
+		address  string
+		tls      bool
+		optional bool
+		check    func(*testing.T, ListenAddressConfig)
 	}{
-		{"no tls params", "tcps://127.0.0.1:0", ErrErrorMissingTLSParameters},
-		{"no key", fmt.Sprintf("tcps://127.0.0.1:0/?tlscert=%s", s.serverCertPath), ErrErrorMissingTLSParameters},
+		{addr: "unix:///tmp/test.socket", network: "unix", address: "/tmp/test.socket"},
+		{addr: "unix:///tmp/odd%3Fname%23.sock", network: "unix", address: "/tmp/odd?name#.sock"},
+		{addr: "tcp://0.0.0.0:8080", network: "tcp", address: "0.0.0.0:8080"},
+		{addr: "tcp://0.0.0.0:8080/", network: "tcp", address: "0.0.0.0:8080"},
+		{addr: "tcp://[::]:9115", network: "tcp", address: "[::]:9115"},
+		{addr: "tcp://:8080", network: "tcp", address: ":8080"},
+		{addr: "tcp://localhost:0?optional=true", network: "tcp", address: "localhost:0", optional: true},
+		{addr: "tcp://localhost:80?optional=false", network: "tcp", address: "localhost:80"},
 		{
-			"missing cert file",
-			fmt.Sprintf("tcps://127.0.0.1:0/?tlscert=%s&tlskey=%s", "/nonexistent.crt", s.serverKeyPath),
-			ErrErrorLoadingCertificate,
+			addr:    "tcp://localhost:80?readtimeout=1s&readheadertimeout=2s&writetimeout=3m&idletimeout=4h",
+			network: "tcp", address: "localhost:80",
+			check: func(t *testing.T, c ListenAddressConfig) {
+				if c.ReadTimeout != time.Second || c.ReadHeaderTimeout != 2*time.Second ||
+					c.WriteTimeout != 3*time.Minute || c.IdleTimeout != 4*time.Hour {
+					t.Errorf("timeouts = %v %v %v %v", c.ReadTimeout, c.ReadHeaderTimeout, c.WriteTimeout, c.IdleTimeout)
+				}
+			},
 		},
+		{addr: p.tlsAddr("tcps", "0.0.0.0:443"), network: "tcp", address: "0.0.0.0:443", tls: true},
+		{addr: p.tlsAddr("tcps", "0.0.0.0:443/"), network: "tcp", address: "0.0.0.0:443", tls: true},
+		{addr: p.tlsAddr("unixs", "/tmp/s.sock"), network: "unix", address: "/tmp/s.sock", tls: true},
 		{
-			"missing client ca file",
-			fmt.Sprintf("tcps://127.0.0.1:0/?tlscert=%s&tlskey=%s&tlsclientca=/nonexistent.crt",
-				s.serverCertPath, s.serverKeyPath),
-			ErrErrorLoadingClientCACertificate,
-		},
-		{
-			"client ca without certificates",
-			fmt.Sprintf("tcps://127.0.0.1:0/?tlscert=%s&tlskey=%s&tlsclientca=%s",
-				s.serverCertPath, s.serverKeyPath, emptyPEM),
-			ErrErrorLoadingClientCACertificate,
-		},
-		{
-			"invalid client cert mode",
-			fmt.Sprintf("tcps://127.0.0.1:0/?tlscert=%s&tlskey=%s&tlsclientcert=sometimes",
-				s.serverCertPath, s.serverKeyPath),
-			ErrBadParameters,
-		},
-		{
-			"requireandverify without client ca",
-			fmt.Sprintf("tcps://127.0.0.1:0/?tlscert=%s&tlskey=%s&tlsclientcert=requireandverify",
-				s.serverCertPath, s.serverKeyPath),
-			ErrBadParameters,
-		},
-		{
-			"verifyifgiven without client ca",
-			fmt.Sprintf("tcps://127.0.0.1:0/?tlscert=%s&tlskey=%s&tlsclientcert=verifyifgiven",
-				s.serverCertPath, s.serverKeyPath),
-			ErrBadParameters,
+			addr:    p.tlsAddr("tcps", "0.0.0.0:443", "tlsclientca="+p.clientCA, "optional=1"),
+			network: "tcp", address: "0.0.0.0:443", tls: true, optional: true,
 		},
 	}
 
 	for _, tc := range cases {
-		_, err := ParseAddress(tc.address)
-		c.Assert(errors.Is(err, tc.want), Equals, true, Commentf("%s: got %v, want %v", tc.name, err, tc.want))
+		t.Run(tc.addr, func(t *testing.T) {
+			c, err := ParseAddress(tc.addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.NetworkType != tc.network || c.Address != tc.address {
+				t.Errorf("got %s %q, want %s %q", c.NetworkType, c.Address, tc.network, tc.address)
+			}
+			if (c.TLSConfig != nil) != tc.tls {
+				t.Errorf("TLSConfig = %v, want TLS %v", c.TLSConfig, tc.tls)
+			}
+			if c.TLSConfig != nil && c.TLSConfig.MinVersion != tls.VersionTLS12 {
+				t.Errorf("MinVersion = %x, want TLS 1.2", c.TLSConfig.MinVersion)
+			}
+			if c.Optional != tc.optional {
+				t.Errorf("Optional = %v, want %v", c.Optional, tc.optional)
+			}
+			if tc.check != nil {
+				tc.check(t, c)
+			}
+		})
 	}
 }
 
-// TestParseAddressClientCertModes checks each tlsclientcert mode maps to its tls.ClientAuthType.
-func (s *MultiHTTPSuite) TestParseAddressClientCertModes(c *C) {
+func TestParseAddressInvalid(t *testing.T) {
+	p := newTestPKI(t)
+	emptyCA := filepath.Join(p.dir, "empty.crt")
+	if err := os.WriteFile(emptyCA, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	cases := []struct {
-		mode string
-		ca   bool
-		want tls.ClientAuthType
+		addr string
+		want error
 	}{
-		{"", false, tls.NoClientCert},
-		{"", true, tls.RequireAndVerifyClientCert},
-		{"none", false, tls.NoClientCert},
-		{"request", false, tls.RequestClientCert},
-		{"require", false, tls.RequireAnyClientCert},
-		{"verifyifgiven", true, tls.VerifyClientCertIfGiven},
-		{"requireandverify", true, tls.RequireAndVerifyClientCert},
+		{"fake://0.0.0.0:8080", ErrUnknownListenScheme},
+		{"0.0.0.0:8080", ErrBadParameters},
+		{"/tmp/x.sock", ErrUnknownListenScheme},
+		{"tcp://%zz", ErrBadParameters},
+		// Unix paths: host, relative, opaque, empty, directory, fragment.
+		{"unix://tmp/x.sock", ErrBadParameters},
+		{"unix://relative.sock", ErrBadParameters},
+		{"unix:relative.sock", ErrBadParameters},
+		{"unix://", ErrBadParameters},
+		{"unix:///", ErrBadParameters},
+		{"unix:///tmp/", ErrBadParameters},
+		{"unix:///tmp/a#b.sock", ErrBadParameters},
+		{"unix:///tmp/a?b.sock", ErrBadParameters},
+		// TCP host:port.
+		{"tcp://", ErrBadParameters},
+		{"tcp://localhost", ErrBadParameters},
+		{"tcp://localhost:", ErrBadParameters},
+		{"tcp://localhost:80/path", ErrBadParameters},
+		{"tcp://user@localhost:80", ErrBadParameters},
+		{"tcp://localhost:80?", ErrBadParameters},
+		// Query strictness.
+		{"tcp://localhost:80?bogus=1", ErrBadParameters},
+		{"tcp://localhost:80?optional", ErrBadParameters},
+		{"tcp://localhost:80?optional=", ErrBadParameters},
+		{"tcp://localhost:80?optional=maybe", ErrBadParameters},
+		{"tcp://localhost:80?optional=true&optional=true", ErrBadParameters},
+		{"tcp://localhost:80?optional=true&&optional=false", ErrBadParameters},
+		{"tcp://localhost:80?readtimeout=10", ErrBadParameters},
+		{"tcp://localhost:80?readtimeout=-1s", ErrBadParameters},
+		{"tcp://localhost:80?idletimeout=%zz", ErrBadParameters},
+		// TLS params on non-TLS schemes.
+		{"tcp://localhost:80?tlscert=" + p.serverCert + "&tlskey=" + p.serverKey, ErrBadParameters},
+		{"unix:///tmp/s.sock?tlsclientca=" + p.clientCA, ErrBadParameters},
+		// TLS configuration.
+		{"tcps://localhost:443", ErrErrorMissingTLSParameters},
+		{"tcps://localhost:443?tlscert=" + p.serverCert, ErrErrorMissingTLSParameters},
+		{"tcps://localhost:443?tlscert=/nonexistent&tlskey=/nonexistent", ErrErrorLoadingCertificate},
+		{p.tlsAddr("tcps", "localhost:443", "tlsclientCA="+p.clientCA), ErrBadParameters},
+		{p.tlsAddr("tcps", "localhost:443", "tlsclientca=/nonexistent"), ErrErrorLoadingClientCACertificate},
+		{p.tlsAddr("tcps", "localhost:443", "tlsclientca="+emptyCA), ErrErrorLoadingClientCACertificate},
+		{p.tlsAddr("tcps", "localhost:443", "tlsclientcert=bogus"), ErrInvalidClientCertParam},
+		{p.tlsAddr("tcps", "localhost:443", "tlsclientcert=bogus"), ErrBadParameters},
+		{p.tlsAddr("tcps", "localhost:443", "tlsclientcert=verifyifgiven"), ErrBadParameters},
+		{p.tlsAddr("tcps", "localhost:443", "tlsclientcert=requireandverify"), ErrBadParameters},
+		// A CA with a non-verifying mode would be advertised but never checked.
+		{p.tlsAddr("tcps", "localhost:443", "tlsclientca="+p.clientCA, "tlsclientcert=none"), ErrBadParameters},
+		{p.tlsAddr("tcps", "localhost:443", "tlsclientca="+p.clientCA, "tlsclientcert=request"), ErrBadParameters},
+		{p.tlsAddr("tcps", "localhost:443", "tlsclientca="+p.clientCA, "tlsclientcert=require"), ErrBadParameters},
 	}
 
 	for _, tc := range cases {
-		address := fmt.Sprintf("tcps://127.0.0.1:0/?tlscert=%s&tlskey=%s", s.serverCertPath, s.serverKeyPath)
-		if tc.ca {
-			address += "&tlsclientca=" + s.clientCARootPath
+		t.Run(tc.addr, func(t *testing.T) {
+			_, err := ParseAddress(tc.addr)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseAddressClientCertModes(t *testing.T) {
+	p := newTestPKI(t)
+	ca := "tlsclientca=" + p.clientCA
+
+	cases := []struct {
+		params []string
+		want   tls.ClientAuthType
+	}{
+		{nil, tls.NoClientCert},
+		{[]string{"tlsclientcert=none"}, tls.NoClientCert},
+		{[]string{"tlsclientcert=request"}, tls.RequestClientCert},
+		{[]string{"tlsclientcert=require"}, tls.RequireAnyClientCert},
+		{[]string{ca}, tls.RequireAndVerifyClientCert},
+		{[]string{ca, "tlsclientcert=verifyifgiven"}, tls.VerifyClientCertIfGiven},
+		{[]string{ca, "tlsclientcert=requireandverify"}, tls.RequireAndVerifyClientCert},
+	}
+
+	for _, tc := range cases {
+		t.Run(strings.Join(tc.params, "&"), func(t *testing.T) {
+			c, err := ParseAddress(p.tlsAddr("tcps", "localhost:443", tc.params...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.TLSConfig.ClientAuth != tc.want {
+				t.Errorf("ClientAuth = %v, want %v", c.TLSConfig.ClientAuth, tc.want)
+			}
+			if (c.TLSConfig.ClientCAs != nil) != (len(tc.params) > 0 && tc.params[0] == ca) {
+				t.Errorf("ClientCAs = %v", c.TLSConfig.ClientCAs)
+			}
+		})
+	}
+}
+
+func TestListenTCP(t *testing.T) {
+	addr := freeTCPAddr(t)
+	mustListen(t, "tcp://"+addr)
+
+	body, err := get(&http.Client{Timeout: 5 * time.Second}, "http://"+addr)
+	if err != nil || body != "ok" {
+		t.Fatalf("got %q, %v", body, err)
+	}
+}
+
+func TestListenUnix(t *testing.T) {
+	path := shortSocketPath(t)
+	listeners := mustListen(t, "unix://"+path)
+
+	body, err := get(unixClient(path, nil), "http://unix/")
+	if err != nil || body != "ok" {
+		t.Fatalf("got %q, %v", body, err)
+	}
+
+	CloseAndCleanUpListeners(listeners)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("socket file still exists after cleanup: %v", err)
+	}
+}
+
+func TestListenUnixS(t *testing.T) {
+	p := newTestPKI(t)
+	path := shortSocketPath(t)
+	mustListen(t, p.tlsAddr("unixs", path))
+
+	roots := x509.NewCertPool()
+	roots.AddCert(p.serverCA)
+	client := unixClient(path, &tls.Config{RootCAs: roots, ServerName: "localhost", MinVersion: tls.VersionTLS12})
+	body, err := get(client, "https://unix/")
+	if err != nil || body != "ok" {
+		t.Fatalf("got %q, %v", body, err)
+	}
+
+	// The socket really is TLS: plain HTTP must not get a response.
+	if body, err := get(unixClient(path, nil), "http://unix/"); err == nil && body == "ok" {
+		t.Fatal("plain HTTP request to a unixs listener was served")
+	}
+}
+
+// TestCleanupLeavesReplacementSocket checks that cleaning up an old listener
+// doesn't delete a socket another listener has since bound at the same path.
+func TestCleanupLeavesReplacementSocket(t *testing.T) {
+	path := shortSocketPath(t)
+	oldListeners, _, err := ListenFunc([]string{"unix://" + path}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = oldListeners[0].Close()
+
+	replacement, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Close()
+
+	CloseAndCleanUpListeners(oldListeners)
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("replacement socket was removed: %v", err)
+	}
+}
+
+// TestListenTCPSClientCerts checks every client certificate mode end to end,
+// with no client certificate, a valid one, and one from an unrelated CA.
+func TestListenTCPSClientCerts(t *testing.T) {
+	p := newTestPKI(t)
+	ca := "tlsclientca=" + p.clientCA
+
+	type outcome struct{ noCert, goodCert, wrongCert bool }
+	cases := []struct {
+		name   string
+		params []string
+		want   outcome
+	}{
+		{"default", nil, outcome{true, true, true}},
+		{"none", []string{"tlsclientcert=none"}, outcome{true, true, true}},
+		{"request", []string{"tlsclientcert=request"}, outcome{true, true, true}},
+		{"require", []string{"tlsclientcert=require"}, outcome{false, true, true}},
+		{"ca default", []string{ca}, outcome{false, true, false}},
+		{"verifyifgiven", []string{ca, "tlsclientcert=verifyifgiven"}, outcome{true, true, false}},
+		{"requireandverify", []string{ca, "tlsclientcert=requireandverify"}, outcome{false, true, false}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := freeTCPAddr(t)
+			mustListen(t, p.tlsAddr("tcps", addr, tc.params...))
+			url := "https://" + addr
+
+			for _, client := range []struct {
+				name string
+				cert *tls.Certificate
+				want bool
+			}{
+				{"no cert", nil, tc.want.noCert},
+				{"good cert", &p.clientCert, tc.want.goodCert},
+				{"wrong-CA cert", &p.wrongClientCert, tc.want.wrongCert},
+			} {
+				body, err := get(p.tlsClient(client.cert), url)
+				if ok := err == nil && body == "ok"; ok != client.want {
+					t.Errorf("%s: accepted = %v (err %v), want %v", client.name, ok, err, client.want)
+				}
+			}
+		})
+	}
+}
+
+// waitForClose reports whether the server closes conn within limit.
+func waitForClose(conn net.Conn, limit time.Duration) bool {
+	_ = conn.SetReadDeadline(time.Now().Add(limit))
+	_, err := bufio.NewReader(conn).ReadByte()
+	var netErr net.Error
+	return !errors.As(err, &netErr) || !netErr.Timeout()
+}
+
+func TestListenTimeouts(t *testing.T) {
+	t.Run("readheadertimeout closes a stalled request", func(t *testing.T) {
+		addr := freeTCPAddr(t)
+		mustListen(t, "tcp://"+addr+"?readheadertimeout=100ms")
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if tc.mode != "" {
-			address += "&tlsclientcert=" + tc.mode
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "GET / HTTP/1.1\r\n")
+		if !waitForClose(conn, 5*time.Second) {
+			t.Fatal("server kept a stalled request open past readheadertimeout")
 		}
-		addrConfig, err := ParseAddress(address)
-		c.Assert(err, IsNil, Commentf("mode %q", tc.mode))
-		c.Assert(addrConfig.TLSConfig.ClientAuth, Equals, tc.want, Commentf("mode %q", tc.mode))
-	}
-}
+	})
 
-func (s *MultiHTTPSuite) TestListenUnix(c *C) {
-	testSocketPath := filepath.Join(c.MkDir(), "test.socket")
-
-	listeners, _, err := Listen(
-		[]string{fmt.Sprintf("unix://%s", testSocketPath)},
-		http.NewServeMux(),
-	)
-	c.Assert(err, IsNil)
-
-	for _, listener := range listeners {
-		addr := listener.Addr()
-		//fmt.Printf("%T : %v", addr, addr)
-		switch addr.(type) {
-		case *net.UnixAddr:
-			_, serr := os.Stat(testSocketPath)
-			c.Assert(os.IsNotExist(serr), Equals, false)
+	t.Run("no timeout by default", func(t *testing.T) {
+		addr := freeTCPAddr(t)
+		mustListen(t, "tcp://"+addr)
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
 		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "GET / HTTP/1.1\r\n")
+		if waitForClose(conn, 500*time.Millisecond) {
+			t.Fatal("server closed a stalled request with no timeout configured")
+		}
+	})
 
-	}
-
-	CloseAndCleanUpListeners(listeners)
-	// Check the listener socket was cleaned up
-	_, err = os.Stat(testSocketPath)
-	c.Assert(os.IsNotExist(err), Equals, true)
+	t.Run("ListenFunc rejects HTTP timeouts", func(t *testing.T) {
+		_, _, err := ListenFunc([]string{"tcp://" + freeTCPAddr(t) + "?idletimeout=1s"}, nil)
+		if !errors.Is(err, ErrBadParameters) {
+			t.Fatalf("err = %v, want ErrBadParameters", err)
+		}
+	})
 }
 
-func (s *MultiHTTPSuite) TestListenTCP(c *C) {
-	// Port 0: the kernel picks a free port, so the test can't collide with
-	// a service already running on the machine.
-	testSocketPath := "127.0.0.1:0"
-
-	listeners, _, err := Listen(
-		[]string{fmt.Sprintf("tcp://%s", testSocketPath)},
-		http.NewServeMux(),
-	)
-	c.Assert(err, IsNil)
-
-	for _, listener := range listeners {
-		addr, ok := listener.Addr().(*net.TCPAddr)
-		c.Assert(ok, Equals, true)
-		c.Assert(addr.IP.String(), Equals, "127.0.0.1")
-		c.Assert(addr.Port, Not(Equals), 0)
+func TestListenErrorChannel(t *testing.T) {
+	addr := freeTCPAddr(t)
+	listeners, errCh, err := Listen([]string{"tcp://" + addr}, http.HandlerFunc(httpEcho))
+	if err != nil {
+		t.Fatal(err)
 	}
+	_ = listeners[0].Close()
 
-	CloseAndCleanUpListeners(listeners)
+	select {
+	case le := <-errCh:
+		if le.Listener != listeners[0] || le.Error == nil {
+			t.Fatalf("got ListenerError{%v, %v}", le.Listener, le.Error)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no ListenerError after the listener was closed")
+	}
 }
 
-func (s *MultiHTTPSuite) TestListenTCPS(c *C) {
-	// Port 0: the kernel picks a free port, so the test can't collide with
-	// a service already running on the machine.
-	testSocketPath := "127.0.0.1:0"
-	testAddr := fmt.Sprintf(
-		"tcps://%s/?tlscert=%s&tlskey=%s&tlsclientca=%s",
-		testSocketPath,
-		s.serverCertPath,
-		s.serverKeyPath,
-		s.clientCARootPath,
-	)
+func TestListenFunc(t *testing.T) {
+	addrs := []string{"tcp://" + freeTCPAddr(t), "tcp://" + freeTCPAddr(t)}
+	failure := errors.New("listenFunc failed")
+	called := make(chan net.Listener, len(addrs))
 
-	listeners, _, err := Listen([]string{testAddr}, http.NewServeMux())
-	c.Assert(err, IsNil)
+	listeners, errCh, err := ListenFunc(addrs, func(l net.Listener) error {
+		called <- l
+		if l.Addr().String() == strings.TrimPrefix(addrs[0], "tcp://") {
+			return failure
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer CloseAndCleanUpListeners(listeners)
 
-	for _, listener := range listeners {
-		addr, ok := listener.Addr().(*net.TCPAddr)
-		c.Assert(ok, Equals, true)
-		c.Assert(addr.IP.String(), Equals, "127.0.0.1")
-		c.Assert(addr.Port, Not(Equals), 0)
+	if len(listeners) != 2 {
+		t.Fatalf("got %d listeners, want 2", len(listeners))
+	}
+	for range addrs {
+		select {
+		case <-called:
+		case <-time.After(5 * time.Second):
+			t.Fatal("listenFunc not called for every listener")
+		}
 	}
 
-	CloseAndCleanUpListeners(listeners)
-}
-
-// TestListenTCPSWithClientCA starts a TLS listener with a client certificate and tests
-// that requests can be made against it using a client certificate.
-func (s *MultiHTTPSuite) TestListenTCPSWithClientCADefault(c *C) {
-	testSocketPath := "127.0.0.1:0"
-
-	testAddr := fmt.Sprintf(
-		"tcps://%s/?tlscert=%s&tlskey=%s&tlsclientca=%s",
-		testSocketPath,
-		s.serverCertPath,
-		s.serverKeyPath,
-		s.clientCARootPath,
-	)
-
-	listeners, _, err := Listen([]string{testAddr}, http.HandlerFunc(httpEcho))
-	c.Assert(err, IsNil)
-
-	// Send an unauthenticated request to the server
-	client := resty.New()
-	client.SetRootCertificates(s.serverCertPath)
-
-	// Test that we demand a client certificate
-	defer client.Close()
-	for _, listener := range listeners {
-		testURL := fmt.Sprintf("https://%s", listener.Addr().String())
-		_, err := client.R().
-			SetTimeout(time.Second).
-			Get(testURL)
-		c.Assert(err, Not(IsNil))
-		var urlErr *url.Error
-		c.Assert(errors.As(err, &urlErr), Equals, true)
-		// TLS 1.3 delivers the alert during the handshake or on the first read,
-		// depending on timing, so match the alert rather than the whole message.
-		c.Assert(strings.Contains(urlErr.Err.Error(), "remote error: tls: certificate required"), Equals, true,
-			Commentf("unexpected error: %v", urlErr.Err))
+	select {
+	case le := <-errCh:
+		if le.Listener != listeners[0] || !errors.Is(le.Error, failure) {
+			t.Fatalf("got ListenerError{%v, %v}", le.Listener, le.Error)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no ListenerError for a listenFunc that failed")
 	}
-
-	// Add the client certificates
-	client.SetCertificateFromFile(s.clientCertPath, s.clientKeyPath)
-	for _, listener := range listeners {
-		testURL := fmt.Sprintf("https://%s", listener.Addr().String())
-		res, err := client.R().
-			SetTimeout(time.Second).
-			Get(testURL)
-		c.Assert(err, IsNil)
-		c.Assert(err, IsNil, Commentf("could not make request to test server: %v", testURL))
-		c.Assert(res.String(), Equals, "OK")
+	select {
+	case le := <-errCh:
+		t.Fatalf("unexpected ListenerError for a nil return: %v", le.Error)
+	case <-time.After(100 * time.Millisecond):
 	}
-
-	CloseAndCleanUpListeners(listeners)
 }
 
-// TestListenTCPSWithOptionalClientCA starts a TLS listener requesting a client certificate
-// but not validating anything.
-func (s *MultiHTTPSuite) TestListenTCPSWithOptionalClientCert(c *C) {
-	testSocketPath := "127.0.0.1:0"
-
-	testAddr := fmt.Sprintf(
-		"tcps://%s/?tlscert=%s&tlskey=%s&tlsclientcert=request",
-		testSocketPath,
-		s.serverCertPath,
-		s.serverKeyPath,
-	)
-
-	listeners, _, err := Listen([]string{testAddr}, http.HandlerFunc(httpEcho))
-	c.Assert(err, IsNil)
-
-	// Send an unauthenticated request to the server
-	client := resty.New()
-	client.SetRootCertificates(s.serverCertPath)
-
-	// Test that requests are accepted without a client cert
-	defer client.Close()
-	for _, listener := range listeners {
-		testURL := fmt.Sprintf("https://%s", listener.Addr().String())
-		res, err := client.R().
-			SetTimeout(time.Second).
-			Get(testURL)
-		c.Assert(err, IsNil, Commentf("request without client cert failed: %v", testURL))
-		c.Assert(res.String(), Equals, "OK")
+func TestListenFuncNil(t *testing.T) {
+	addr := freeTCPAddr(t)
+	listeners, _, err := ListenFunc([]string{"tcp://" + addr}, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// Test that requests are accepted with a client cert
-	client.SetCertificateFromFile(s.clientCertPath, s.clientKeyPath)
-	for _, listener := range listeners {
-		testURL := fmt.Sprintf("https://%s", listener.Addr().String())
-		res, err := client.R().
-			SetTimeout(time.Second).
-			Get(testURL)
-		c.Assert(err, IsNil, Commentf("request with client cert failed: %v", testURL))
-		c.Assert(res.String(), Equals, "OK")
+	defer CloseAndCleanUpListeners(listeners)
+	if len(listeners) != 1 || listeners[0].Addr().String() != addr {
+		t.Fatalf("got %v", listeners)
 	}
-
-	CloseAndCleanUpListeners(listeners)
 }
 
-// TestListenTCPSWithOptionalClientCA starts a TLS listener requesting a client certificate
-// but not validating anything.
-func (s *MultiHTTPSuite) TestListenTCPSWithRequiredClientCert(c *C) {
-	testSocketPath := "127.0.0.1:0"
-
-	testAddr := fmt.Sprintf(
-		"tcps://%s/?tlscert=%s&tlskey=%s&tlsclientcert=require",
-		testSocketPath,
-		s.serverCertPath,
-		s.serverKeyPath,
-	)
-
-	listeners, _, err := Listen([]string{testAddr}, http.HandlerFunc(httpEcho))
-	c.Assert(err, IsNil)
-
-	// Send an unauthenticated request to the server
-	client := resty.New()
-	client.SetRootCertificates(s.serverCertPath)
-
-	// Test that requests are accepted without a client cert
-	defer client.Close()
-	for _, listener := range listeners {
-		testURL := fmt.Sprintf("https://%s", listener.Addr().String())
-		_, err := client.R().
-			SetTimeout(time.Second).
-			Get(testURL)
-		c.Assert(err, Not(IsNil))
-		var urlErr *url.Error
-		c.Assert(errors.As(err, &urlErr), Equals, true)
-		// TLS 1.3 delivers the alert during the handshake or on the first read,
-		// depending on timing, so match the alert rather than the whole message.
-		c.Assert(strings.Contains(urlErr.Err.Error(), "remote error: tls: certificate required"), Equals, true,
-			Commentf("unexpected error: %v", urlErr.Err))
+func assertClosed(t *testing.T, addr string) {
+	t.Helper()
+	// Nothing may be listening: the port can be bound again.
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("%s is still in use: %v", addr, err)
 	}
+	_ = l.Close()
+}
 
-	// Test that requests are accepted with a client cert
-	client.SetCertificateFromFile(s.clientCertPath, s.clientKeyPath)
-	for _, listener := range listeners {
-		testURL := fmt.Sprintf("https://%s", listener.Addr().String())
-		res, err := client.R().
-			SetTimeout(time.Second).
-			Get(testURL)
-		c.Assert(err, IsNil, Commentf("request with client cert failed: %v", testURL))
-		c.Assert(res.String(), Equals, "OK")
+func TestListenRequiredFailureClosesAll(t *testing.T) {
+	first := freeTCPAddr(t)
+	busy := busyTCPAddr(t)
+	listeners, errCh, err := Listen([]string{"tcp://" + first, "tcp://" + busy}, http.HandlerFunc(httpEcho))
+
+	var addrErr *AddressError
+	if !errors.As(err, &addrErr) || addrErr.Address != "tcp://"+busy {
+		t.Fatalf("err = %v, want an AddressError for %s", err, busy)
 	}
-
-	CloseAndCleanUpListeners(listeners)
+	if listeners != nil {
+		t.Fatalf("got listeners %v, want nil", listeners)
+	}
+	assertClosed(t, first)
+	select {
+	case le := <-errCh:
+		t.Fatalf("unexpected ListenerError: %v", le.Error)
+	case <-time.After(100 * time.Millisecond):
+	}
 }
 
-// Simple handler for testing purposes
-func httpEcho(w http.ResponseWriter, r *http.Request) {
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("OK\n"))
+func TestListenParseFailureBindsNothing(t *testing.T) {
+	first := freeTCPAddr(t)
+	_, _, err := Listen([]string{"tcp://" + first, "tcp://localhost:80?bogus=1"}, http.HandlerFunc(httpEcho))
+	if !errors.Is(err, ErrBadParameters) {
+		t.Fatalf("err = %v, want ErrBadParameters", err)
+	}
+	assertClosed(t, first)
 }
 
-// generateTestCA invents a test CA
-func generateTestCA(c *C) (*x509.Certificate, any) {
-	// Generate a CA certificate
-	privKey := lo.Must(certutils.GeneratePrivateKey(certutils.PrivateKeyTypeEcp256))
-	csr := lo.Must(certutils.GenerateCSR(pkix.Name{
-		Country:            []string{"TEST"},
-		Organization:       []string{"TEST_ORG"},
-		OrganizationalUnit: []string{"TEST_OU"},
-		CommonName:         c.TestName(),
-	}, certutils.CSRParameters{
-		KeyUsage: x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		IsCA:     true,
-	}, privKey))
+func TestListenOptionalFailureSkipped(t *testing.T) {
+	good := freeTCPAddr(t)
+	busy := "tcp://" + busyTCPAddr(t) + "?optional=true"
 
-	cert := lo.Must(certutils.SignCertificate(csr, nil, privKey, certutils.SigningParameters{
-		SerialNumber: time.Now().UnixNano(),
-		NotBefore:    certutils.CertificateNotBefore(),
-		NotAfter:     certutils.CACertificateNotAfter(0),
-	}))
+	listeners, _, skipped, err := ListenWithSkipped([]string{"tcp://" + good, busy}, http.HandlerFunc(httpEcho))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer CloseAndCleanUpListeners(listeners)
 
-	return cert, privKey
+	if len(listeners) != 1 || listeners[0].Addr().String() != good {
+		t.Fatalf("got listeners %v, want just %s", listeners, good)
+	}
+	if len(skipped) != 1 || skipped[0].Address != busy || skipped[0].Err == nil {
+		t.Fatalf("got skipped %v, want %s", skipped, busy)
+	}
+	if body, err := get(&http.Client{Timeout: 5 * time.Second}, "http://"+good); err != nil || body != "ok" {
+		t.Fatalf("got %q, %v", body, err)
+	}
 }
 
-// generateServerCert generates a client certificate
-func generateServerCert(c *C, ca *x509.Certificate, cakey any) (*x509.Certificate, any) {
-	privKey := lo.Must(certutils.GeneratePrivateKey(certutils.PrivateKeyTypeEcp256))
-	csr := lo.Must(certutils.GenerateCSR(pkix.Name{
-		Country:            []string{"TEST"},
-		Organization:       []string{"TEST_ORG"},
-		OrganizationalUnit: []string{"TEST_OU"},
-		CommonName:         c.TestName(),
-	}, certutils.CSRParameters{
-		KeyUsage:    x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IsCA:        false,
-	}, privKey, "127.0.0.1"))
+func TestListenAllOptionalFail(t *testing.T) {
+	busy := "tcp://" + busyTCPAddr(t) + "?optional=true"
+	listeners, _, err := Listen([]string{busy}, http.HandlerFunc(httpEcho))
 
-	cert := lo.Must(certutils.SignCertificate(csr, ca, cakey, certutils.SigningParameters{
-		SerialNumber: time.Now().UnixNano(),
-		NotBefore:    certutils.CertificateNotBefore(),
-		NotAfter:     certutils.CertificateNotAfter(0, ca),
-	}))
-
-	return cert, privKey
+	var addrErr *AddressError
+	if !errors.Is(err, ErrNoListeners) || !errors.As(err, &addrErr) || addrErr.Address != busy {
+		t.Fatalf("err = %v, want ErrNoListeners wrapping an AddressError for %s", err, busy)
+	}
+	if listeners != nil {
+		t.Fatalf("got listeners %v, want nil", listeners)
+	}
 }
 
-// generateClientCert generates a client certificate
-func generateClientCert(c *C, ca *x509.Certificate, cakey any) (*x509.Certificate, any) {
-	privKey := lo.Must(certutils.GeneratePrivateKey(certutils.PrivateKeyTypeEcp256))
-	csr := lo.Must(certutils.GenerateCSR(pkix.Name{
-		Country:            []string{"TEST"},
-		Organization:       []string{"TEST_ORG"},
-		OrganizationalUnit: []string{"TEST_OU"},
-		CommonName:         c.TestName(),
-	}, certutils.CSRParameters{
-		KeyUsage:    x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-		IsCA:        false,
-	}, privKey, c.TestName()))
+func TestListenNoAddresses(t *testing.T) {
+	listeners, _, err := Listen(nil, http.HandlerFunc(httpEcho))
+	if err != nil || len(listeners) != 0 {
+		t.Fatalf("got %v, %v", listeners, err)
+	}
+}
 
-	cert := lo.Must(certutils.SignCertificate(csr, ca, cakey, certutils.SigningParameters{
-		SerialNumber: time.Now().UnixNano(),
-		NotBefore:    certutils.CertificateNotBefore(),
-		NotAfter:     certutils.CertificateNotAfter(0, ca),
-	}))
-
-	return cert, privKey
+func TestAddressErrorMessage(t *testing.T) {
+	err := &AddressError{Address: "tcp://x", Err: ErrBadParameters}
+	if got := err.Error(); got != fmt.Sprintf("listen address %q: %v", "tcp://x", ErrBadParameters) {
+		t.Fatalf("Error() = %q", got)
+	}
 }
