@@ -1,5 +1,5 @@
-# golangci-lint v2 configuration, used by `go run mage.go lint`.
-# `go run mage.go style` / `fmt` run their own fixed formatter set and ignore this file.
+# golangci-lint v2 configuration, used by the "lint" job in .github/workflows/integration.yml.
+# The "style" job runs a fixed formatter set with --no-config and ignores this file.
 version: "2"
 
 linters:

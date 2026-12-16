@@ -56,6 +56,8 @@ jobs:
       - name: Test
         run: go test -race -covermode=atomic -coverprofile=.cover.out ./...
       - name: Coveralls
+        # Coverage upload is informational; a Coveralls outage must not fail CI.
+        continue-on-error: true
         uses: shogo82148/actions-goveralls@v1
         with:
           path-to-profile: .cover.out
