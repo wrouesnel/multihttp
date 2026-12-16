@@ -65,6 +65,10 @@ jobs:
           check-latest: true
       - name: Test
         run: go test -race -covermode=atomic -coverprofile=.cover.out ./...
+      - name: Require 100% coverage
+        run: |
+          go tool cover -func=.cover.out | tee .cover.txt | grep -v '100.0%' || true
+          tail -n1 .cover.txt | grep -q '100.0%'
       - name: Coveralls
         if: matrix.go-version == 'stable'
         # Coverage upload is informational; a Coveralls outage must not fail CI.

@@ -354,6 +354,7 @@ func TestParseAddressInvalid(t *testing.T) {
 		{"tcp://localhost:80?readtimeout=10", ErrBadParameters},
 		{"tcp://localhost:80?readtimeout=-1s", ErrBadParameters},
 		{"tcp://localhost:80?idletimeout=%zz", ErrBadParameters},
+		{"tcp://localhost:80?%zz=1", ErrBadParameters},
 		// TLS params on non-TLS schemes.
 		{"tcp://localhost:80?tlscert=" + p.serverCert + "&tlskey=" + p.serverKey, ErrBadParameters},
 		{"unix:///tmp/s.sock?tlsclientca=" + p.clientCA, ErrBadParameters},
@@ -803,5 +804,66 @@ func TestAddressErrorMessage(t *testing.T) {
 	err := &AddressError{Address: "tcp://x", Err: ErrBadParameters}
 	if got := err.Error(); got != fmt.Sprintf("listen address %q: %v", "tcp://x", ErrBadParameters) {
 		t.Fatalf("Error() = %q", got)
+	}
+}
+
+// TestUnixListenerSocketGoneBeforeWrap covers a socket file removed before
+// the listener could record it: Close must then leave the path alone.
+func TestUnixListenerSocketGoneBeforeWrap(t *testing.T) {
+	path := shortSocketPath(t)
+	ul, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	l := newUnixListener(ul, path)
+
+	// Something else now owns the path.
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("unrelated file at the socket path was removed: %v", err)
+	}
+}
+
+func TestClientCertParamEnum(t *testing.T) {
+	names := ClientCertParamNames()
+	values := ClientCertParamValues()
+	if len(names) != 5 || len(values) != 5 {
+		t.Fatalf("names %v, values %v", names, values)
+	}
+	for i, v := range values {
+		if !v.IsValid() || v.String() != names[i] {
+			t.Errorf("value %q: IsValid %v, name %q", v, v.IsValid(), names[i])
+		}
+
+		text, err := v.MarshalText()
+		if err != nil || string(text) != names[i] {
+			t.Errorf("MarshalText(%q) = %q, %v", v, text, err)
+		}
+
+		var parsed ClientCertParam
+		if err := parsed.UnmarshalText(text); err != nil || parsed != v {
+			t.Errorf("UnmarshalText(%q) = %q, %v", text, parsed, err)
+		}
+
+		appended, err := v.AppendText([]byte("x="))
+		if err != nil || string(appended) != "x="+names[i] {
+			t.Errorf("AppendText(%q) = %q, %v", v, appended, err)
+		}
+	}
+
+	if ClientCertParam("bogus").IsValid() {
+		t.Error("bogus is valid")
+	}
+	parsed := ClientCertParamRequire
+	if err := parsed.UnmarshalText([]byte("bogus")); !errors.Is(err, ErrInvalidClientCertParam) || parsed != ClientCertParamRequire {
+		t.Errorf("UnmarshalText(bogus) = %q, %v", parsed, err)
 	}
 }

@@ -131,7 +131,8 @@ when upgrading:
 multihttp is a plain Go library with no build tooling of its own:
 
 * `go test ./...` runs the tests, which use only the standard library. The library supports
-  Go 1.22 and later; CI tests on 1.22 and the current release.
+  Go 1.22 and later; CI tests on 1.22 and the current release, and requires 100% statement
+  coverage.
 * `go generate ./...` regenerates `multihttp_enum.go` with the pinned `go-enum` tool. It needs
   Go 1.26 or later. The tool is declared in `tools/go.mod`, a separate module, so the library's
   own `go.mod` has no dependencies for consumers to inherit.
