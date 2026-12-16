@@ -3,7 +3,6 @@ module github.com/wrouesnel/multihttp
 go 1.25.0
 
 require (
-	github.com/hashicorp/errwrap v1.1.0
 	github.com/samber/lo v1.53.0
 	github.com/wrouesnel/certutils v0.0.0-20251129012838-92fb45586f35
 	gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c

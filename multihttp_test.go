@@ -1,6 +1,7 @@
-package multihttp //nolint: typecheck
+package multihttp
 
 import (
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
@@ -142,13 +143,97 @@ func (s *MultiHTTPSuite) TestParseAddress(c *C) {
 	c.Assert(addrConfig.TLSConfig, NotNil)
 
 	addrConfig, err = ParseAddress("fake://0.0.0.0:8080")
-	c.Assert(err, Not(IsNil))
+	c.Assert(errors.Is(err, ErrUnknownListenScheme), Equals, true)
+}
+
+// TestParseAddressErrors checks that misconfigured TLS addresses fail with the
+// matching sentinel error.
+func (s *MultiHTTPSuite) TestParseAddressErrors(c *C) {
+	emptyPEM := filepath.Join(c.MkDir(), "empty.crt")
+	lo.Must0(os.WriteFile(emptyPEM, []byte("not a certificate\n"), os.FileMode(0600)))
+
+	cases := []struct {
+		name    string
+		address string
+		want    error
+	}{
+		{"no tls params", "tcps://127.0.0.1:0", ErrErrorMissingTLSParameters},
+		{"no key", fmt.Sprintf("tcps://127.0.0.1:0/?tlscert=%s", s.serverCertPath), ErrErrorMissingTLSParameters},
+		{
+			"missing cert file",
+			fmt.Sprintf("tcps://127.0.0.1:0/?tlscert=%s&tlskey=%s", "/nonexistent.crt", s.serverKeyPath),
+			ErrErrorLoadingCertificate,
+		},
+		{
+			"missing client ca file",
+			fmt.Sprintf("tcps://127.0.0.1:0/?tlscert=%s&tlskey=%s&tlsclientca=/nonexistent.crt",
+				s.serverCertPath, s.serverKeyPath),
+			ErrErrorLoadingClientCACertificate,
+		},
+		{
+			"client ca without certificates",
+			fmt.Sprintf("tcps://127.0.0.1:0/?tlscert=%s&tlskey=%s&tlsclientca=%s",
+				s.serverCertPath, s.serverKeyPath, emptyPEM),
+			ErrErrorLoadingClientCACertificate,
+		},
+		{
+			"invalid client cert mode",
+			fmt.Sprintf("tcps://127.0.0.1:0/?tlscert=%s&tlskey=%s&tlsclientcert=sometimes",
+				s.serverCertPath, s.serverKeyPath),
+			ErrBadParameters,
+		},
+		{
+			"requireandverify without client ca",
+			fmt.Sprintf("tcps://127.0.0.1:0/?tlscert=%s&tlskey=%s&tlsclientcert=requireandverify",
+				s.serverCertPath, s.serverKeyPath),
+			ErrBadParameters,
+		},
+		{
+			"verifyifgiven without client ca",
+			fmt.Sprintf("tcps://127.0.0.1:0/?tlscert=%s&tlskey=%s&tlsclientcert=verifyifgiven",
+				s.serverCertPath, s.serverKeyPath),
+			ErrBadParameters,
+		},
+	}
+
+	for _, tc := range cases {
+		_, err := ParseAddress(tc.address)
+		c.Assert(errors.Is(err, tc.want), Equals, true, Commentf("%s: got %v, want %v", tc.name, err, tc.want))
+	}
+}
+
+// TestParseAddressClientCertModes checks each tlsclientcert mode maps to its tls.ClientAuthType.
+func (s *MultiHTTPSuite) TestParseAddressClientCertModes(c *C) {
+	cases := []struct {
+		mode string
+		ca   bool
+		want tls.ClientAuthType
+	}{
+		{"", false, tls.NoClientCert},
+		{"", true, tls.RequireAndVerifyClientCert},
+		{"none", false, tls.NoClientCert},
+		{"request", false, tls.RequestClientCert},
+		{"require", false, tls.RequireAnyClientCert},
+		{"verifyifgiven", true, tls.VerifyClientCertIfGiven},
+		{"requireandverify", true, tls.RequireAndVerifyClientCert},
+	}
+
+	for _, tc := range cases {
+		address := fmt.Sprintf("tcps://127.0.0.1:0/?tlscert=%s&tlskey=%s", s.serverCertPath, s.serverKeyPath)
+		if tc.ca {
+			address += "&tlsclientca=" + s.clientCARootPath
+		}
+		if tc.mode != "" {
+			address += "&tlsclientcert=" + tc.mode
+		}
+		addrConfig, err := ParseAddress(address)
+		c.Assert(err, IsNil, Commentf("mode %q", tc.mode))
+		c.Assert(addrConfig.TLSConfig.ClientAuth, Equals, tc.want, Commentf("mode %q", tc.mode))
+	}
 }
 
 func (s *MultiHTTPSuite) TestListenUnix(c *C) {
-	testSocketPath := "/tmp/test.socket"
-
-	defer os.Remove(testSocketPath) // nolint: errcheck
+	testSocketPath := filepath.Join(c.MkDir(), "test.socket")
 
 	listeners, _, err := Listen(
 		[]string{fmt.Sprintf("unix://%s", testSocketPath)},

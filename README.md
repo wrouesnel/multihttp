@@ -28,7 +28,14 @@ With TLS client authentication:
 
 `tlsclientcert` sets how client certificates are handled: `none`, `request`, `require`,
 `verifyifgiven` or `requireandverify`. It defaults to `requireandverify` when `tlsclientca`
-is given, and to `none` otherwise.
+is given, and to `none` otherwise. The two verifying modes need `tlsclientca`, so that clients
+are never verified against the system's public roots.
+
+Accepted TCP connections, TLS ones included, get 3-minute keep-alives.
+
+Errors from `ParseAddress` and `Listen` wrap the package's `Err*` values: match them with
+`errors.Is`. A listener that stops serving sends a `*ListenerError` (carrying the listener and
+its error in `Err`) on the channel `Listen` returns.
 
 ## Development
 
