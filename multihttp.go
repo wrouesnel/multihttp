@@ -61,19 +61,10 @@ type ListenAddressConfig struct {
 }
 
 // ListenerError is sent on Listen's error channel when a listener stops serving.
+// It pairs the listener with the error it stopped with.
 type ListenerError struct {
 	Listener net.Listener
-	Err      error
-}
-
-// Unwrap returns the error the listener stopped with.
-func (e ListenerError) Unwrap() error {
-	return e.Err
-}
-
-// Error describes the listener and the error it stopped with.
-func (e ListenerError) Error() string {
-	return fmt.Sprintf("listener %s: %s", e.Listener.Addr().String(), e.Err.Error())
+	Error    error
 }
 
 func getNetworkTypeAndAddressFromURL(u *url.URL) (string, string) {
@@ -257,7 +248,7 @@ func ListenFunc(
 					// Return the listener and the error it returned.
 					errCh <- &ListenerError{
 						Listener: listener,
-						Err:      err,
+						Error:    err,
 					}
 				}
 			}(listener)

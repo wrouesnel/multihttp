@@ -35,7 +35,7 @@ Accepted TCP connections, TLS ones included, get 3-minute keep-alives.
 
 Errors from `ParseAddress` and `Listen` wrap the package's `Err*` values: match them with
 `errors.Is`. A listener that stops serving sends a `*ListenerError` (carrying the listener and
-its error in `Err`) on the channel `Listen` returns.
+its error in `Error`) on the channel `Listen` returns.
 
 ## Development
 

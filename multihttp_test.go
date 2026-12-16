@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -334,7 +335,10 @@ func (s *MultiHTTPSuite) TestListenTCPSWithClientCADefault(c *C) {
 		c.Assert(err, Not(IsNil))
 		var urlErr *url.Error
 		c.Assert(errors.As(err, &urlErr), Equals, true)
-		c.Assert(urlErr.Err.Error(), Equals, "remote error: tls: certificate required")
+		// TLS 1.3 delivers the alert during the handshake or on the first read,
+		// depending on timing, so match the alert rather than the whole message.
+		c.Assert(strings.Contains(urlErr.Err.Error(), "remote error: tls: certificate required"), Equals, true,
+			Commentf("unexpected error: %v", urlErr.Err))
 	}
 
 	// Add the client certificates
@@ -425,7 +429,10 @@ func (s *MultiHTTPSuite) TestListenTCPSWithRequiredClientCert(c *C) {
 		c.Assert(err, Not(IsNil))
 		var urlErr *url.Error
 		c.Assert(errors.As(err, &urlErr), Equals, true)
-		c.Assert(urlErr.Err.Error(), Equals, "remote error: tls: certificate required")
+		// TLS 1.3 delivers the alert during the handshake or on the first read,
+		// depending on timing, so match the alert rather than the whole message.
+		c.Assert(strings.Contains(urlErr.Err.Error(), "remote error: tls: certificate required"), Equals, true,
+			Commentf("unexpected error: %v", urlErr.Err))
 	}
 
 	// Test that requests are accepted with a client cert
