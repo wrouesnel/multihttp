@@ -3,51 +3,58 @@ name: Build and Test
 "on":
   push:
     branches:
-      - "*"
+      - "**"
     tags:
       - v*
   pull_request:
     branches:
-      - "*"
-  workflow_call:
+      - "**"
+
+env:
+  GOLANGCI_LINT: github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+
 jobs:
   style:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
       - name: Setup Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v7
         with:
-          go-version: 1.18
-      - name: Check style
-        run: go run mage.go style
+          go-version-file: go.mod
+      - name: Check formatting
+        run: go run "$GOLANGCI_LINT" fmt --no-config --enable=gofmt --enable=goimports --diff ./...
+      - name: Check generated code is current
+        run: |
+          go generate ./...
+          git diff --exit-code
 
   lint:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
       - name: Setup Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v7
         with:
-          go-version: 1.18
+          go-version-file: go.mod
+      - name: Vet
+        run: go vet ./...
       - name: Lint
-        run: go run mage.go lint
+        run: go run "$GOLANGCI_LINT" run ./...
 
   test:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
       - name: Setup Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v7
         with:
-          go-version: 1.18
+          go-version-file: go.mod
       - name: Test
-        run: go run mage.go test
-      - name: Merge Coverage Files
-        run: go run mage.go coverage
+        run: go test -race -covermode=atomic -coverprofile=.cover.out ./...
       - name: Coveralls
         uses: shogo82148/actions-goveralls@v1
         with:

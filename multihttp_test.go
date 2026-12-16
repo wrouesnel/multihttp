@@ -174,7 +174,9 @@ func (s *MultiHTTPSuite) TestListenUnix(c *C) {
 }
 
 func (s *MultiHTTPSuite) TestListenTCP(c *C) {
-	testSocketPath := "127.0.0.1:8080"
+	// Port 0: the kernel picks a free port, so the test can't collide with
+	// a service already running on the machine.
+	testSocketPath := "127.0.0.1:0"
 
 	listeners, _, err := Listen(
 		[]string{fmt.Sprintf("tcp://%s", testSocketPath)},
@@ -183,14 +185,19 @@ func (s *MultiHTTPSuite) TestListenTCP(c *C) {
 	c.Assert(err, IsNil)
 
 	for _, listener := range listeners {
-		c.Assert(listener.Addr().String(), Equals, testSocketPath)
+		addr, ok := listener.Addr().(*net.TCPAddr)
+		c.Assert(ok, Equals, true)
+		c.Assert(addr.IP.String(), Equals, "127.0.0.1")
+		c.Assert(addr.Port, Not(Equals), 0)
 	}
 
 	CloseAndCleanUpListeners(listeners)
 }
 
 func (s *MultiHTTPSuite) TestListenTCPS(c *C) {
-	testSocketPath := "127.0.0.1:8443"
+	// Port 0: the kernel picks a free port, so the test can't collide with
+	// a service already running on the machine.
+	testSocketPath := "127.0.0.1:0"
 	testAddr := fmt.Sprintf(
 		"tcps://%s/?tlscert=%s&tlskey=%s&tlsclientca=%s",
 		testSocketPath,
@@ -203,7 +210,10 @@ func (s *MultiHTTPSuite) TestListenTCPS(c *C) {
 	c.Assert(err, IsNil)
 
 	for _, listener := range listeners {
-		c.Assert(listener.Addr().String(), Equals, testSocketPath)
+		addr, ok := listener.Addr().(*net.TCPAddr)
+		c.Assert(ok, Equals, true)
+		c.Assert(addr.IP.String(), Equals, "127.0.0.1")
+		c.Assert(addr.Port, Not(Equals), 0)
 	}
 
 	CloseAndCleanUpListeners(listeners)
@@ -237,7 +247,8 @@ func (s *MultiHTTPSuite) TestListenTCPSWithClientCADefault(c *C) {
 			SetTimeout(time.Second).
 			Get(testURL)
 		c.Assert(err, Not(IsNil))
-		urlErr, _ := errors.AsType[*url.Error](err)
+		var urlErr *url.Error
+		c.Assert(errors.As(err, &urlErr), Equals, true)
 		c.Assert(urlErr.Err.Error(), Equals, "remote error: tls: certificate required")
 	}
 
@@ -327,7 +338,8 @@ func (s *MultiHTTPSuite) TestListenTCPSWithRequiredClientCert(c *C) {
 			SetTimeout(time.Second).
 			Get(testURL)
 		c.Assert(err, Not(IsNil))
-		urlErr, _ := errors.AsType[*url.Error](err)
+		var urlErr *url.Error
+		c.Assert(errors.As(err, &urlErr), Equals, true)
 		c.Assert(urlErr.Err.Error(), Equals, "remote error: tls: certificate required")
 	}
 
@@ -348,7 +360,7 @@ func (s *MultiHTTPSuite) TestListenTCPSWithRequiredClientCert(c *C) {
 // Simple handler for testing purposes
 func httpEcho(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
-	w.Write([]byte("OK\n"))
+	_, _ = w.Write([]byte("OK\n"))
 }
 
 // generateTestCA invents a test CA

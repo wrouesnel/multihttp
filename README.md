@@ -25,3 +25,17 @@ Servers are started by specifying addresses with URL-like schemas:
 With TLS client authentication:
 
 * `tcps://0.0.0.0:443?tlscert=/path/to/file/in/pem/format.crt&tlskey=/path/to/file/in/pem/format.pem&tlsclientca=/path/to/cert`
+
+`tlsclientcert` sets how client certificates are handled: `none`, `request`, `require`,
+`verifyifgiven` or `requireandverify`. It defaults to `requireandverify` when `tlsclientca`
+is given, and to `none` otherwise.
+
+## Development
+
+multihttp is a plain Go library with no build tooling of its own:
+
+* `go test ./...` runs the tests.
+* `go generate ./...` regenerates `multihttp_enum.go` with the pinned `go-enum` tool (see the
+  `tool` directive in `go.mod`).
+* CI runs `golangci-lint` v2 (configured by `.golangci.yml`) and checks formatting and that
+  generated code is current.
