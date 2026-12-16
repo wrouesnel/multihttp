@@ -16,8 +16,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -111,7 +113,9 @@ type ListenerError struct {
 }
 
 // AddressError reports an address that could not be parsed or listened on.
-// Listen's errors are AddressErrors; errors.Is and errors.As see through them.
+// Every error from Listen is or wraps one, except ErrNoListeners for an empty
+// address list: use errors.As to get it, and errors.Is to match the Err*
+// values it wraps.
 type AddressError struct {
 	Address string
 	Err     error
@@ -211,7 +215,8 @@ func ParseAddress(address string) (ListenAddressConfig, error) {
 
 	network := strings.TrimSuffix(urlp.Scheme, "s")
 
-	if urlp.Opaque != "" {
+	// Also rejects opaque forms such as unix:relative.sock and unix:/abs.sock.
+	if !strings.HasPrefix(address, urlp.Scheme+"://") {
 		return retAddr, badParam("address must be written %s://...", urlp.Scheme)
 	}
 
@@ -231,6 +236,10 @@ func ParseAddress(address string) (ListenAddressConfig, error) {
 				urlp.Scheme, urlp.Scheme, urlp.Scheme)
 		}
 
+		if _, portErr := strconv.ParseUint(port, 10, 16); portErr != nil {
+			return retAddr, badParam("port %q is not a number from 0 to 65535", port)
+		}
+
 		if urlp.Path != "" && urlp.Path != "/" {
 			return retAddr, badParam("%s addresses take no path", urlp.Scheme)
 		}
@@ -246,6 +255,10 @@ func ParseAddress(address string) (ListenAddressConfig, error) {
 			return retAddr, badParam("%s addresses need a socket file path", urlp.Scheme)
 		}
 
+		if strings.ContainsRune(urlp.Path, 0) {
+			return retAddr, badParam("socket path contains a NUL byte")
+		}
+
 		retAddr.Address = urlp.Path
 	}
 
@@ -256,7 +269,13 @@ func ParseAddress(address string) (ListenAddressConfig, error) {
 		return retAddr, err
 	}
 
+	keys := make([]string, 0, len(params))
 	for key := range params {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	for _, key := range keys {
 		switch {
 		case commonParams[key]:
 		case tlsParams[key]:
@@ -268,20 +287,24 @@ func ParseAddress(address string) (ListenAddressConfig, error) {
 		}
 	}
 
-	if value, ok := params[optionalParam]; ok {
-		retAddr.Optional, err = strconv.ParseBool(value)
-		if err != nil {
-			return retAddr, badParam("%s=%s is not true or false", optionalParam, value)
-		}
+	switch value := params[optionalParam]; value {
+	case "", "false":
+	case "true":
+		retAddr.Optional = true
+	default:
+		return retAddr, badParam("%s=%s is not true or false", optionalParam, value)
 	}
 
-	for key, field := range map[string]*time.Duration{
-		readTimeoutParam:       &retAddr.ReadTimeout,
-		readHeaderTimeoutParam: &retAddr.ReadHeaderTimeout,
-		writeTimeoutParam:      &retAddr.WriteTimeout,
-		idleTimeoutParam:       &retAddr.IdleTimeout,
+	for _, timeout := range []struct {
+		key   string
+		field *time.Duration
+	}{
+		{readTimeoutParam, &retAddr.ReadTimeout},
+		{readHeaderTimeoutParam, &retAddr.ReadHeaderTimeout},
+		{writeTimeoutParam, &retAddr.WriteTimeout},
+		{idleTimeoutParam, &retAddr.IdleTimeout},
 	} {
-		if *field, err = parseDurationParam(params, key); err != nil {
+		if *timeout.field, err = parseDurationParam(params, timeout.key); err != nil {
 			return retAddr, err
 		}
 	}
@@ -370,10 +393,40 @@ func ParseAddress(address string) (ListenAddressConfig, error) {
 	return retAddr, nil
 }
 
+// unixListener removes its socket file on Close only if the file at that path
+// is still the one it created. net.UnixListener would remove whatever is
+// there, including a socket another process has since bound at the path.
+type unixListener struct {
+	*net.UnixListener
+	path      string
+	info      os.FileInfo
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func newUnixListener(listener *net.UnixListener, path string) *unixListener {
+	listener.SetUnlinkOnClose(false)
+	info, _ := os.Lstat(path) // nil if it can't be stat'd: the file is then left alone.
+	return &unixListener{UnixListener: listener, path: path, info: info}
+}
+
+func (l *unixListener) Close() error {
+	l.closeOnce.Do(func() {
+		l.closeErr = l.UnixListener.Close()
+		if l.info == nil {
+			return
+		}
+		if current, err := os.Lstat(l.path); err == nil && os.SameFile(current, l.info) {
+			_ = os.Remove(l.path)
+		}
+	})
+	return l.closeErr
+}
+
 // CloseAndCleanUpListeners closes a list of listeners. Errors are ignored: it
 // is for shutdown. Closing a Unix socket listener created by this package
-// removes its socket file; nothing else at that path is touched, so a socket a
-// newer process has since bound there is left alone.
+// removes its socket file, but only if it is still the socket the listener
+// created: a socket another process has since bound at the path is left alone.
 func CloseAndCleanUpListeners(listeners []net.Listener) {
 	for _, listener := range listeners {
 		_ = listener.Close()
@@ -389,8 +442,9 @@ func CloseAndCleanUpListeners(listeners []net.Listener) {
 // invalid, or a listener without optional=true cannot be created, Listen
 // closes the listeners it already created and returns nil listeners and an
 // *AddressError; no handler has run by then. Optional addresses that fail to
-// listen are skipped (ListenWithSkipped reports them); if no listener at all
-// can be created, Listen fails with ErrNoListeners.
+// listen are skipped (ListenWithSkipped reports them). If no listener at all
+// is created, including when addresses is empty, Listen fails with an error
+// matching ErrNoListeners.
 func Listen(
 	addresses []string,
 	handler http.Handler,
@@ -406,15 +460,18 @@ func ListenWithSkipped(
 	handler http.Handler,
 ) ([]net.Listener, <-chan *ListenerError, []*AddressError, error) {
 	return listen(addresses, true, func(config *ListenAddressConfig, listener net.Listener) error {
-		server := &http.Server{
-			Handler:           handler,
-			ReadTimeout:       config.ReadTimeout,
-			ReadHeaderTimeout: config.ReadHeaderTimeout,
-			WriteTimeout:      config.WriteTimeout,
-			IdleTimeout:       config.IdleTimeout,
-		}
-		return server.Serve(listener)
+		return newHTTPServer(config, handler).Serve(listener)
 	})
+}
+
+func newHTTPServer(config *ListenAddressConfig, handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadTimeout:       config.ReadTimeout,
+		ReadHeaderTimeout: config.ReadHeaderTimeout,
+		WriteTimeout:      config.WriteTimeout,
+		IdleTimeout:       config.IdleTimeout,
+	}
 }
 
 // ListenFunc is a non-blocking function to listen on multiple sockets, running
@@ -496,6 +553,10 @@ func listen(
 			return nil, errCh, skipped, addrErr
 		}
 
+		if ul, ok := listener.(*net.UnixListener); ok {
+			listener = newUnixListener(ul, config.Address)
+		}
+
 		if config.TLSConfig != nil {
 			listener = tls.NewListener(listener, config.TLSConfig)
 		}
@@ -504,7 +565,10 @@ func listen(
 		listenerConfig = append(listenerConfig, config)
 	}
 
-	if len(addresses) > 0 && len(listeners) == 0 {
+	if len(listeners) == 0 {
+		if len(skipped) == 0 {
+			return nil, errCh, nil, fmt.Errorf("%w: no addresses given", ErrNoListeners)
+		}
 		return nil, errCh, skipped, fmt.Errorf("%w: %w", ErrNoListeners, skipped[0])
 	}
 

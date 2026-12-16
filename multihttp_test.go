@@ -273,7 +273,7 @@ func TestParseAddressValid(t *testing.T) {
 		{addr: p.tlsAddr("tcps", "0.0.0.0:443/"), network: "tcp", address: "0.0.0.0:443", tls: true},
 		{addr: p.tlsAddr("unixs", "/tmp/s.sock"), network: "unix", address: "/tmp/s.sock", tls: true},
 		{
-			addr:    p.tlsAddr("tcps", "0.0.0.0:443", "tlsclientca="+p.clientCA, "optional=1"),
+			addr:    p.tlsAddr("tcps", "0.0.0.0:443", "tlsclientca="+p.clientCA, "optional=true"),
 			network: "tcp", address: "0.0.0.0:443", tls: true, optional: true,
 		},
 	}
@@ -292,6 +292,9 @@ func TestParseAddressValid(t *testing.T) {
 			}
 			if c.TLSConfig != nil && c.TLSConfig.MinVersion != tls.VersionTLS12 {
 				t.Errorf("MinVersion = %x, want TLS 1.2", c.TLSConfig.MinVersion)
+			}
+			if c.TLSConfig != nil && strings.Join(c.TLSConfig.NextProtos, ",") != "http/1.1" {
+				t.Errorf("NextProtos = %v, want http/1.1", c.TLSConfig.NextProtos)
 			}
 			if c.Optional != tc.optional {
 				t.Errorf("Optional = %v, want %v", c.Optional, tc.optional)
@@ -327,10 +330,15 @@ func TestParseAddressInvalid(t *testing.T) {
 		{"unix:///tmp/", ErrBadParameters},
 		{"unix:///tmp/a#b.sock", ErrBadParameters},
 		{"unix:///tmp/a?b.sock", ErrBadParameters},
+		{"unix:/abs.sock", ErrBadParameters},
+		{"unix:///tmp/nul%00x.sock", ErrBadParameters},
 		// TCP host:port.
 		{"tcp://", ErrBadParameters},
 		{"tcp://localhost", ErrBadParameters},
 		{"tcp://localhost:", ErrBadParameters},
+		{"tcp://localhost:99999", ErrBadParameters},
+		{"tcp://localhost:http", ErrBadParameters},
+		{"tcp://localhost:-1", ErrBadParameters},
 		{"tcp://localhost:80/path", ErrBadParameters},
 		{"tcp://user@localhost:80", ErrBadParameters},
 		{"tcp://localhost:80?", ErrBadParameters},
@@ -339,6 +347,8 @@ func TestParseAddressInvalid(t *testing.T) {
 		{"tcp://localhost:80?optional", ErrBadParameters},
 		{"tcp://localhost:80?optional=", ErrBadParameters},
 		{"tcp://localhost:80?optional=maybe", ErrBadParameters},
+		{"tcp://localhost:80?optional=1", ErrBadParameters},
+		{"tcp://localhost:80?optional=TRUE", ErrBadParameters},
 		{"tcp://localhost:80?optional=true&optional=true", ErrBadParameters},
 		{"tcp://localhost:80?optional=true&&optional=false", ErrBadParameters},
 		{"tcp://localhost:80?readtimeout=10", ErrBadParameters},
@@ -353,6 +363,8 @@ func TestParseAddressInvalid(t *testing.T) {
 		{"tcps://localhost:443?tlscert=/nonexistent&tlskey=/nonexistent", ErrErrorLoadingCertificate},
 		{p.tlsAddr("tcps", "localhost:443", "tlsclientCA="+p.clientCA), ErrBadParameters},
 		{p.tlsAddr("tcps", "localhost:443", "tlsclientca=/nonexistent"), ErrErrorLoadingClientCACertificate},
+		// An empty CA must not quietly mean "no client authentication".
+		{p.tlsAddr("tcps", "localhost:443", "tlsclientca="), ErrBadParameters},
 		{p.tlsAddr("tcps", "localhost:443", "tlsclientca="+emptyCA), ErrErrorLoadingClientCACertificate},
 		{p.tlsAddr("tcps", "localhost:443", "tlsclientcert=bogus"), ErrInvalidClientCertParam},
 		{p.tlsAddr("tcps", "localhost:443", "tlsclientcert=bogus"), ErrBadParameters},
@@ -473,6 +485,55 @@ func TestCleanupLeavesReplacementSocket(t *testing.T) {
 	}
 }
 
+// TestCleanupOpenListenerLeavesReplacementSocket is the usual restart race:
+// a new process removes the old socket file and binds its own while the old
+// listener is still open, then the old process shuts down.
+func TestCleanupOpenListenerLeavesReplacementSocket(t *testing.T) {
+	p := newTestPKI(t)
+	for _, scheme := range []string{"unix", "unixs"} {
+		t.Run(scheme, func(t *testing.T) {
+			path := shortSocketPath(t)
+			addr := "unix://" + path
+			if scheme == "unixs" {
+				addr = p.tlsAddr("unixs", path)
+			}
+			oldListeners, _, err := ListenFunc([]string{addr}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			replacement, err := net.Listen("unix", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer replacement.Close()
+
+			CloseAndCleanUpListeners(oldListeners)
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("replacement socket was removed: %v", err)
+			}
+			// Closing twice is harmless and still leaves it alone.
+			_ = oldListeners[0].Close()
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("replacement socket was removed: %v", err)
+			}
+		})
+	}
+}
+
+func TestListenUnixSRemovesSocket(t *testing.T) {
+	p := newTestPKI(t)
+	path := shortSocketPath(t)
+	listeners := mustListen(t, p.tlsAddr("unixs", path))
+	CloseAndCleanUpListeners(listeners)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("socket file still exists after cleanup: %v", err)
+	}
+}
+
 // TestListenTCPSClientCerts checks every client certificate mode end to end,
 // with no client certificate, a valid one, and one from an unrelated CA.
 func TestListenTCPSClientCerts(t *testing.T) {
@@ -555,6 +616,23 @@ func TestListenTimeouts(t *testing.T) {
 		}
 	})
 
+	t.Run("every timeout reaches the http.Server", func(t *testing.T) {
+		c, err := ParseAddress("tcp://localhost:80?readtimeout=1s&readheadertimeout=2s&writetimeout=3s&idletimeout=4s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := newHTTPServer(&c, http.HandlerFunc(httpEcho))
+		if srv.ReadTimeout != time.Second || srv.ReadHeaderTimeout != 2*time.Second ||
+			srv.WriteTimeout != 3*time.Second || srv.IdleTimeout != 4*time.Second || srv.Handler == nil {
+			t.Fatalf("server = %+v", srv)
+		}
+		c, _ = ParseAddress("tcp://localhost:80")
+		srv = newHTTPServer(&c, nil)
+		if srv.ReadTimeout != 0 || srv.ReadHeaderTimeout != 0 || srv.WriteTimeout != 0 || srv.IdleTimeout != 0 {
+			t.Fatalf("default server has timeouts: %+v", srv)
+		}
+	})
+
 	t.Run("ListenFunc rejects HTTP timeouts", func(t *testing.T) {
 		_, _, err := ListenFunc([]string{"tcp://" + freeTCPAddr(t) + "?idletimeout=1s"}, nil)
 		if !errors.Is(err, ErrBadParameters) {
@@ -568,6 +646,11 @@ func TestListenErrorChannel(t *testing.T) {
 	listeners, errCh, err := Listen([]string{"tcp://" + addr}, http.HandlerFunc(httpEcho))
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Buffered for every listener, so serving goroutines can exit even if
+	// the caller never reads the channel.
+	if cap(errCh) != 1 {
+		t.Fatalf("cap(errCh) = %d, want 1", cap(errCh))
 	}
 	_ = listeners[0].Close()
 
@@ -711,8 +794,8 @@ func TestListenAllOptionalFail(t *testing.T) {
 
 func TestListenNoAddresses(t *testing.T) {
 	listeners, _, err := Listen(nil, http.HandlerFunc(httpEcho))
-	if err != nil || len(listeners) != 0 {
-		t.Fatalf("got %v, %v", listeners, err)
+	if !errors.Is(err, ErrNoListeners) || listeners != nil {
+		t.Fatalf("got %v, %v; want ErrNoListeners", listeners, err)
 	}
 }
 
